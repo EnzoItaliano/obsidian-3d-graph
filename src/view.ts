@@ -27,6 +27,24 @@ export class Graph3DView extends ItemView {
 	private occludersCacheDirty = true;
 	private readonly RAYCAST_CULL_DISTANCE = 800;
 
+	// Geometry cache: share geometry instances across nodes with same shape+size
+	private geometryCache = new Map<string, THREE.BufferGeometry>();
+
+	// Frustum culling for label updates
+	private reusableFrustum = new THREE.Frustum();
+	private reusableMatrix = new THREE.Matrix4();
+
+	// Reusable vectors for keyboard movement (avoid per-frame allocations)
+	private reusableKbDirection = new THREE.Vector3();
+	private reusableKbRight = new THREE.Vector3();
+	private reusableKbMoveVector = new THREE.Vector3();
+	private reusableKbNewPos = new THREE.Vector3();
+	private reusableKbNewTarget = new THREE.Vector3();
+
+	// Pre-computed maps for O(1) lookups during interaction
+	private adjacencyMap = new Map<string, { nodes: Set<string>, links: Set<object> }>();
+	private reciprocalLinkSet = new Set<string>();
+
 	private nodeMeshes = new WeakMap<GraphNode, THREE.Mesh>();
 	private nodeSprites = new WeakMap<GraphNode, SpriteText>();
 
@@ -52,7 +70,7 @@ export class Graph3DView extends ItemView {
 	private readonly CLICK_DELAY = 250;
 
 	private lastLabelUpdateTime = 0;
-	private readonly LABEL_UPDATE_INTERVAL = 100;
+	private readonly LABEL_UPDATE_INTERVAL_BASE = 100;
 
 	// Keyboard controls state
 	private pressedKeys = new Set<string>();
@@ -429,13 +447,13 @@ export class Graph3DView extends ItemView {
 		if (!controls || !camera) return;
 
 		const moveSpeed = this.settings.keyboardMoveSpeed;
-		const direction = new THREE.Vector3();
+		const direction = this.reusableKbDirection;
 		camera.getWorldDirection(direction);
 
-		const right = new THREE.Vector3();
+		const right = this.reusableKbRight;
 		right.crossVectors(direction, camera.up).normalize();
 
-		const moveVector = new THREE.Vector3();
+		const moveVector = this.reusableKbMoveVector.set(0, 0, 0);
 
 		if (this.pressedKeys.has('w')) moveVector.add(direction);
 		if (this.pressedKeys.has('s')) moveVector.sub(direction);
@@ -444,22 +462,22 @@ export class Graph3DView extends ItemView {
 
 		if (moveVector.lengthSq() > 0) {
 			moveVector.normalize().multiplyScalar(moveSpeed);
-			const newPos = new THREE.Vector3().copy(camera.position).add(moveVector);
-			const newTarget = new THREE.Vector3().copy(controls.target).add(moveVector);
+			const newPos = this.reusableKbNewPos.copy(camera.position).add(moveVector);
+			const newTarget = this.reusableKbNewTarget.copy(controls.target).add(moveVector);
 			this.graph.cameraPosition(newPos, newTarget);
 		}
 
 		if (this.pressedKeys.has('e')) {
-			const newPos = new THREE.Vector3().copy(camera.position);
+			const newPos = this.reusableKbNewPos.copy(camera.position);
 			newPos.y += moveSpeed;
-			const newTarget = new THREE.Vector3().copy(controls.target);
+			const newTarget = this.reusableKbNewTarget.copy(controls.target);
 			newTarget.y += moveSpeed;
 			this.graph.cameraPosition(newPos, newTarget);
 		}
 		if (this.pressedKeys.has('q')) {
-			const newPos = new THREE.Vector3().copy(camera.position);
+			const newPos = this.reusableKbNewPos.copy(camera.position);
 			newPos.y -= moveSpeed;
-			const newTarget = new THREE.Vector3().copy(controls.target);
+			const newTarget = this.reusableKbNewTarget.copy(controls.target);
 			newTarget.y -= moveSpeed;
 			this.graph.cameraPosition(newPos, newTarget);
 		}
@@ -476,7 +494,7 @@ export class Graph3DView extends ItemView {
 				.linkCurvature((link: ProcessedGraphLink) => this.getLinkCurvature(link))
 				.onEngineTick(() => {
 					const now = performance.now();
-					if (now - this.lastLabelUpdateTime > this.LABEL_UPDATE_INTERVAL) {
+					if (now - this.lastLabelUpdateTime > this.getLabelUpdateInterval()) {
 						this.lastLabelUpdateTime = now;
 						this.updateLabels();
 					}
@@ -563,6 +581,8 @@ export class Graph3DView extends ItemView {
 				this.messageEl.removeClass('is-visible');
 				this.graph.graphData(newData);
 				this.occludersCacheDirty = true;
+				this.buildReciprocalLinkSet();
+				this.buildAdjacencyMap();
 
 				this.updateForces();
 				this.updateDisplay();
@@ -729,6 +749,9 @@ export class Graph3DView extends ItemView {
 
 	public updateDisplay() {
 		if (!this.isGraphInitialized) return;
+		// Clear geometry cache so new settings take effect
+		this.geometryCache.forEach(g => g.dispose());
+		this.geometryCache.clear();
 		// This function is now only for things that require a full object recreation
 		this.graph
 			.nodeThreeObject((node: GraphNode) => this.createNodeObject(node));
@@ -747,6 +770,22 @@ export class Graph3DView extends ItemView {
 		return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 	}
 
+	private getSharedGeometry(shape: NodeShape, size: number): THREE.BufferGeometry {
+		const key = `${shape}-${size}`;
+		if (!this.geometryCache.has(key)) {
+			const s = size * 1.5;
+			let geometry: THREE.BufferGeometry;
+			switch (shape) {
+				case NodeShape.Cube: geometry = new THREE.BoxGeometry(s, s, s); break;
+				case NodeShape.Pyramid: geometry = new THREE.ConeGeometry(s / 1.5, s, 4); break;
+				case NodeShape.Tetrahedron: geometry = new THREE.TetrahedronGeometry(s / 1.2); break;
+				default: geometry = new THREE.SphereGeometry(s / 2);
+			}
+			this.geometryCache.set(key, geometry);
+		}
+		return this.geometryCache.get(key)!;
+	}
+
 	private createNodeObject(node: GraphNode): THREE.Object3D {
 		const group = new THREE.Group();
 
@@ -758,15 +797,8 @@ export class Graph3DView extends ItemView {
 			default: shape = this.settings.nodeShape; size = this.settings.nodeSize;
 		}
 
-		let geometry: THREE.BufferGeometry;
+		const geometry = this.getSharedGeometry(shape, size);
 		const s = size * 1.5;
-
-		switch (shape) {
-			case NodeShape.Cube: geometry = new THREE.BoxGeometry(s, s, s); break;
-			case NodeShape.Pyramid: geometry = new THREE.ConeGeometry(s / 1.5, s, 4); break;
-			case NodeShape.Tetrahedron: geometry = new THREE.TetrahedronGeometry(s / 1.2); break;
-			default: geometry = new THREE.SphereGeometry(s / 2);
-		}
 
 		const color = this.getNodeColor(node);
 		const material = new THREE.MeshLambertMaterial({
@@ -827,6 +859,14 @@ export class Graph3DView extends ItemView {
 		}
 	}
 
+	private getLabelUpdateInterval(): number {
+		const nodeCount = this.graph?.graphData()?.nodes?.length ?? 0;
+		if (nodeCount > 2000) return 300;
+		if (nodeCount > 1000) return 200;
+		if (nodeCount > 500) return 150;
+		return this.LABEL_UPDATE_INTERVAL_BASE;
+	}
+
 	private updateLabels() {
 		if (!this.isGraphInitialized || !this.settings.showNodeLabels) return;
 
@@ -835,14 +875,25 @@ export class Graph3DView extends ItemView {
 
 		if (!nodes || !camera) return;
 
+		// Build frustum for culling off-screen nodes
+		this.reusableMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+		this.reusableFrustum.setFromProjectionMatrix(this.reusableMatrix);
+
 		if (this.settings.labelOcclusion && this.occludersCacheDirty) {
 			this.cachedOccluders = nodes.map((n: GraphNode) => this.nodeMeshes.get(n)).filter(Boolean) as THREE.Mesh[];
 			this.occludersCacheDirty = false;
 		}
 
-		const relevantOccluders = this.settings.labelOcclusion
-			? this.cachedOccluders.filter(mesh => camera.position.distanceTo(mesh.position) < this.RAYCAST_CULL_DISTANCE)
-			: [];
+		// Cap occluders to nearest 50 using distanceToSquared (avoids sqrt)
+		const cullDistSq = this.RAYCAST_CULL_DISTANCE * this.RAYCAST_CULL_DISTANCE;
+		let relevantOccluders: THREE.Mesh[] = [];
+		if (this.settings.labelOcclusion) {
+			const withDist = this.cachedOccluders
+				.map(mesh => ({ mesh, dist: camera.position.distanceToSquared(mesh.position) }))
+				.filter(o => o.dist < cullDistSq);
+			withDist.sort((a, b) => a.dist - b.dist);
+			relevantOccluders = withDist.slice(0, 50).map(o => o.mesh);
+		}
 
 		nodes.forEach((node: GraphNode) => {
 			const sprite = this.nodeSprites.get(node);
@@ -851,6 +902,12 @@ export class Graph3DView extends ItemView {
 			if (node.__threeObj) {
 				node.__threeObj.getWorldPosition(this.reusableNodePosition);
 			} else {
+				sprite.visible = false;
+				return;
+			}
+
+			// Frustum culling: skip nodes outside camera view
+			if (!this.reusableFrustum.containsPoint(this.reusableNodePosition)) {
 				sprite.visible = false;
 				return;
 			}
@@ -922,17 +979,11 @@ export class Graph3DView extends ItemView {
 			this.highlightedLinks.clear();
 			this.highlightedNodes.add(node.id);
 
-			const allLinks = this.graph.graphData().links;
-
-			allLinks.forEach((link: ProcessedGraphLink) => {
-				if (link.source.id === node.id) {
-					this.highlightedNodes.add(link.target.id);
-					this.highlightedLinks.add(link);
-				} else if (link.target.id === node.id) {
-					this.highlightedNodes.add(link.source.id);
-					this.highlightedLinks.add(link);
-				}
-			});
+			const adj = this.adjacencyMap.get(node.id);
+			if (adj) {
+				adj.nodes.forEach(id => this.highlightedNodes.add(id));
+				adj.links.forEach(link => this.highlightedLinks.add(link));
+			}
 
 			if (node.__threeObj && this.settings.zoomOnClick) {
 				const distance = 40;
@@ -968,22 +1019,59 @@ export class Graph3DView extends ItemView {
 
 		if (node) {
 			this.highlightedNodes.add(node.id);
-			this.graph.graphData().links.forEach((link: ProcessedGraphLink) => {
-				if (link.source.id === node.id || link.target.id === node.id) {
-					this.highlightedLinks.add(link);
-				}
-			});
+			const adj = this.adjacencyMap.get(node.id);
+			if (adj) {
+				adj.links.forEach(link => this.highlightedLinks.add(link));
+			}
 		}
 		this.updateColors();
 		this.graph.linkWidth(this.graph.linkWidth());
 		this.graph.linkDirectionalParticles(this.graph.linkDirectionalParticles());
 	}
 
+	private buildAdjacencyMap() {
+		this.adjacencyMap.clear();
+		const links = this.graph.graphData().links;
+		for (const link of links) {
+			const l = link as ProcessedGraphLink;
+			const srcId = l.source?.id ?? (l.source as any);
+			const tgtId = l.target?.id ?? (l.target as any);
+
+			if (!this.adjacencyMap.has(srcId)) this.adjacencyMap.set(srcId, { nodes: new Set(), links: new Set() });
+			if (!this.adjacencyMap.has(tgtId)) this.adjacencyMap.set(tgtId, { nodes: new Set(), links: new Set() });
+
+			this.adjacencyMap.get(srcId)!.nodes.add(tgtId);
+			this.adjacencyMap.get(srcId)!.links.add(link);
+			this.adjacencyMap.get(tgtId)!.nodes.add(srcId);
+			this.adjacencyMap.get(tgtId)!.links.add(link);
+		}
+	}
+
+	private buildReciprocalLinkSet() {
+		this.reciprocalLinkSet.clear();
+		const links = this.graph.graphData().links;
+		const linkKeys = new Set<string>();
+		for (const link of links) {
+			const l = link as ProcessedGraphLink;
+			const src = l.source?.id ?? (l.source as any);
+			const tgt = l.target?.id ?? (l.target as any);
+			linkKeys.add(`${src}->${tgt}`);
+		}
+		for (const key of linkKeys) {
+			const arrowIdx = key.indexOf('->');
+			const src = key.substring(0, arrowIdx);
+			const tgt = key.substring(arrowIdx + 2);
+			if (linkKeys.has(`${tgt}->${src}`)) {
+				this.reciprocalLinkSet.add(key);
+			}
+		}
+	}
+
 	private getLinkCurvature(link: ProcessedGraphLink) {
-		const allLinks = this.graph.graphData().links;
-		const hasReciprocal = allLinks.some((l: ProcessedGraphLink) => l.source.id === link.target.id && l.target.id === link.source.id);
-		if (hasReciprocal) {
-			return link.source.id > link.target.id ? 0.2 : -0.2;
+		const srcId = link.source?.id ?? (link.source as any);
+		const tgtId = link.target?.id ?? (link.target as any);
+		if (this.reciprocalLinkSet.has(`${srcId}->${tgtId}`)) {
+			return srcId > tgtId ? 0.2 : -0.2;
 		}
 		return 0;
 	}
@@ -1016,7 +1104,7 @@ export class Graph3DView extends ItemView {
 			const type = file.extension === 'md' ? NodeType.File : NodeType.Attachment;
 
 			let content = '';
-			if (type === NodeType.File) {
+			if (type === NodeType.File && searchQuery) {
 				content = await this.app.vault.cachedRead(file);
 			}
 
@@ -1113,7 +1201,7 @@ export class Graph3DView extends ItemView {
 		if (options.cleanMesh) {
 			const mesh = this.nodeMeshes.get(node);
 			if (mesh) {
-				mesh.geometry?.dispose();
+				// Don't dispose geometry — it's shared via geometryCache
 				(mesh.material as THREE.Material)?.dispose();
 				this.nodeMeshes.delete(node);
 			}
@@ -1135,6 +1223,8 @@ export class Graph3DView extends ItemView {
 	async onClose() {
 		if (this.clickTimeout) clearTimeout(this.clickTimeout);
 		this.resizeObserver?.disconnect();
+		this.geometryCache.forEach(g => g.dispose());
+		this.geometryCache.clear();
 		if (this.graph) {
 			this.graph.graphData().nodes.forEach((node: GraphNode) => this.cleanupNode(node));
 			this.isGraphInitialized = false;
